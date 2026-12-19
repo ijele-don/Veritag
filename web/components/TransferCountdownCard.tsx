@@ -3,12 +3,14 @@
 import { useEffect, useRef, useState } from "react";
 
 interface TransferCountdownCardProps {
+  unitId?: string;
   transferCode: string;
   /** Unix timestamp (seconds) when the offer expires. Defaults to 24 h from mount if omitted. */
   expiresAt?: number;
   /** QR data URL for the share sheet. If omitted the Share QR button is hidden. */
   shareQrDataUrl?: string;
   onExpired?: () => void;
+  onCancel?: () => void | Promise<void>;
 }
 
 const RING_RADIUS = 44;
@@ -24,15 +26,18 @@ function formatCountdown(secs: number): string {
 }
 
 export function TransferCountdownCard({
+  unitId,
   transferCode,
   expiresAt,
   shareQrDataUrl,
   onExpired,
+  onCancel,
 }: TransferCountdownCardProps) {
   const totalDuration = useRef<number>(0);
   const [secondsLeft, setSecondsLeft] = useState<number>(0);
   const [copied, setCopied] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [isCancelling, setIsCancelling] = useState(false);
 
   // Initialise once
   useEffect(() => {
@@ -76,7 +81,11 @@ export function TransferCountdownCard({
   }
 
   async function handleCopyLink() {
-    const url = `${window.location.origin}/owner?redeem=${encodeURIComponent(transferCode)}`;
+    const params = new URLSearchParams({ redeem: transferCode });
+    if (unitId) {
+      params.set("unitId", unitId);
+    }
+    const url = `${window.location.origin}/owner?${params.toString()}`;
     try {
       await navigator.clipboard.writeText(url);
       setCopiedLink(true);
@@ -213,6 +222,30 @@ export function TransferCountdownCard({
             >
               Share QR Code
             </a>
+          )}
+
+          {onCancel && (
+            <button
+              type="button"
+              disabled={isCancelling}
+              onClick={() => {
+                void (async () => {
+                  setIsCancelling(true);
+                  try {
+                    await onCancel();
+                  } finally {
+                    setIsCancelling(false);
+                  }
+                })();
+              }}
+              className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition disabled:opacity-50 ${
+                isWarning
+                  ? "border border-red-300 bg-white text-red-700 hover:bg-red-50"
+                  : "border border-red-500/40 bg-red-950/40 text-red-300 hover:bg-red-900/60"
+              }`}
+            >
+              {isCancelling ? "Cancelling..." : "Cancel Offer"}
+            </button>
           )}
         </div>
       )}

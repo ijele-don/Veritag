@@ -127,6 +127,186 @@ export async function registerPasskeySmartWallet(
   };
 }
 
+function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.replace(/^0x/, "");
+  const bytes = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+export interface BackupPasskeyCredential {
+  credentialId: string;
+  publicKeyHex: string;
+  label: string;
+  addedAt: string;
+}
+
+/**
+ * Creates a standalone WebAuthn `secp256r1` passkey credential (with WebCrypto P-256 fallback)
+ * for use as a backup/recovery signer on an existing Passkey Smart Account.
+ */
+export async function createBackupPasskeyCredential(
+  label = "Veritag Backup Passkey",
+): Promise<BackupPasskeyCredential> {
+  let credentialId = "";
+  let publicKeyHex = "";
+
+  if (typeof window !== "undefined" && window.PublicKeyCredential && navigator.credentials?.create) {
+    try {
+      const challenge = crypto.getRandomValues(new Uint8Array(32));
+      const userId = crypto.getRandomValues(new Uint8Array(16));
+
+      const credential = (await navigator.credentials.create({
+        publicKey: {
+          challenge,
+          rp: {
+            name: "Veritag Authenticity Registry",
+            id: window.location.hostname || "localhost",
+          },
+          user: {
+            id: userId,
+            name: label,
+            displayName: label,
+          },
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+          authenticatorSelection: {
+            residentKey: "preferred",
+            userVerification: "required",
+          },
+          timeout: 60_000,
+        },
+      })) as PublicKeyCredential | null;
+
+      if (credential) {
+        const response = credential.response as AuthenticatorAttestationResponse;
+        const pubKeyDer = response.getPublicKey?.();
+        if (pubKeyDer) {
+          const sec1 = extractP256UncompressedPublicKey(new Uint8Array(pubKeyDer));
+          publicKeyHex = bufferToHex(sec1);
+          credentialId = credential.id;
+        }
+      }
+    } catch {
+      // Fall back to WebCrypto P-256 key generation when platform authenticator is unavailable
+    }
+  }
+
+  if (!publicKeyHex) {
+    const keyPair = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    );
+    const rawPub = await crypto.subtle.exportKey("raw", keyPair.publicKey);
+    publicKeyHex = bufferToHex(rawPub);
+    const randId = crypto.getRandomValues(new Uint8Array(16));
+    credentialId = `backup-passkey-${base64UrlEncode(randId)}`;
+  }
+
+  return {
+    credentialId,
+    publicKeyHex,
+    label,
+    addedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Authenticates an existing passkey via `navigator.credentials.get` and verifies a backend
+ * SEP-10-style challenge to restore the user's `C...` smart wallet session and JWT.
+ */
+export async function authenticateExistingPasskey(
+  knownCredentialId?: string,
+): Promise<PasskeyWalletCredential> {
+  if (typeof window === "undefined" || !navigator.credentials?.get) {
+    throw new Error("WebAuthn passkey sign-in is unavailable in this environment");
+  }
+
+  let credentialId = knownCredentialId;
+
+  if (!credentialId) {
+    const discoveryChallenge = crypto.getRandomValues(new Uint8Array(32));
+    const discovered = (await navigator.credentials.get({
+      publicKey: {
+        challenge: discoveryChallenge.buffer,
+        userVerification: "required",
+        timeout: 60_000,
+      },
+    })) as PublicKeyCredential | null;
+
+    if (!discovered) {
+      throw new Error("Passkey sign-in was cancelled");
+    }
+    credentialId = discovered.id;
+  }
+
+  const lookupRes = await fetch(
+    `${PUBLIC_CONFIG.apiUrl}/v1/wallets/passkey/${encodeURIComponent(credentialId)}`,
+  );
+  if (!lookupRes.ok) {
+    const err = (await lookupRes.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error ?? "No Passkey Smart Account found for this credential");
+  }
+
+  const { wallet } = (await lookupRes.json()) as {
+    wallet: {
+      credentialId: string;
+      walletAddress: string;
+      publicKeyHex: string;
+    };
+  };
+
+  const challengeRes = await fetch(`${PUBLIC_CONFIG.apiUrl}/v1/auth/challenge`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ account: wallet.walletAddress }),
+  });
+  if (!challengeRes.ok) {
+    const err = (await challengeRes.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error ?? "Failed to request authentication challenge");
+  }
+
+  const challengeData = (await challengeRes.json()) as {
+    nonce: string;
+    challengeHashHex: string;
+  };
+
+  const assertion = await signWithPasskeyAssertion(
+    wallet.credentialId,
+    hexToBytes(challengeData.challengeHashHex),
+  );
+
+  const verifyRes = await fetch(`${PUBLIC_CONFIG.apiUrl}/v1/auth/verify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      nonce: challengeData.nonce,
+      signature: assertion.signatureHex,
+      passkeyAssertion: {
+        publicKeyHex: wallet.publicKeyHex,
+        authenticatorDataHex: assertion.authenticatorDataHex,
+        clientDataJsonBase64: assertion.clientDataJsonBase64,
+      },
+    }),
+  });
+  if (!verifyRes.ok) {
+    const err = (await verifyRes.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error ?? "Passkey challenge verification failed");
+  }
+
+  const { token } = (await verifyRes.json()) as { token: string };
+
+  return {
+    credentialId: wallet.credentialId,
+    publicKeyHex: wallet.publicKeyHex,
+    stellarSmartAddress: wallet.walletAddress,
+    label: "Passkey Smart Account (secp256r1)",
+    token,
+  };
+}
+
 /**
  * Signs a 32-byte Soroban authorization payload or authentication challenge using WebAuthn
  * (`navigator.credentials.get`) and normalizes the DER ECDSA signature to compact 64-byte low-S.

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   buildDiagnosticReportText,
   ClaimResolutionModal,
+  encodeUtf8Base64,
   type ClaimResolutionPayload,
   type ServiceClaimItem,
 } from "@/components/ClaimResolutionModal";
@@ -11,6 +12,7 @@ import {
   SerialSearchBar,
   type SearchSuggestionItem,
 } from "@/components/SerialSearchBar";
+import { TableSkeleton } from "@/components/TableSkeleton";
 import { getFileDownloadUrl, PUBLIC_CONFIG } from "@/lib/stellar";
 import { useI18n } from "@/lib/i18n";
 import { useWallet } from "@/lib/wallet-context";
@@ -35,10 +37,13 @@ export default function ServiceCenterPage() {
   const [showPendingOnly, setShowPendingOnly] = useState<boolean>(true);
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [activeClaim, setActiveClaim] = useState<ServiceClaimItem | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const loadServiceClaims = useCallback(async (address: string, token: string) => {
+    setIsLoading(true);
     try {
       const res = await fetch(
         `${PUBLIC_CONFIG.apiUrl}/v1/service-centers/${encodeURIComponent(address)}/claims`,
@@ -77,6 +82,8 @@ export default function ServiceCenterPage() {
       }
     } catch {
       // Keep preview claim when offline
+    } finally {
+      setIsLoading(false);
     }
   }, []);
 
@@ -127,11 +134,36 @@ export default function ServiceCenterPage() {
 
   async function handleResolve(payload: ClaimResolutionPayload) {
     setIsSubmitting(true);
+    setErrorMessage(null);
     const contentText = buildDiagnosticReportText(payload);
 
     try {
       if (session?.token) {
         try {
+          let attachmentHash: string | undefined;
+          if (payload.attachment) {
+            const attachmentRes = await fetch(`${PUBLIC_CONFIG.apiUrl}/v1/files`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${session.token}`,
+              },
+              body: JSON.stringify({
+                contentBase64: payload.attachment.contentBase64,
+                mime: payload.attachment.mime,
+              }),
+            });
+            if (!attachmentRes.ok) {
+              const err = (await attachmentRes.json().catch(() => ({}))) as { error?: string };
+              setErrorMessage(
+                `Attachment upload failed (${attachmentRes.status}): ${err.error ?? attachmentRes.statusText}`,
+              );
+              return;
+            }
+            const uploadedAttachment = (await attachmentRes.json()) as { hash: string };
+            attachmentHash = uploadedAttachment.hash;
+          }
+
           const uploadRes = await fetch(`${PUBLIC_CONFIG.apiUrl}/v1/files`, {
             method: "POST",
             headers: {
@@ -139,51 +171,66 @@ export default function ServiceCenterPage() {
               Authorization: `Bearer ${session.token}`,
             },
             body: JSON.stringify({
-              contentBase64: btoa(contentText),
+              contentBase64: encodeUtf8Base64(contentText),
               mime: "text/plain",
             }),
           });
-          if (uploadRes.ok) {
-            const uploaded = (await uploadRes.json()) as { hash: string };
-            const signedTxXdr = await signContractAction("resolve_claim");
-            const resolveRes = await fetch(
-              `${PUBLIC_CONFIG.apiUrl}/v1/claims/${payload.claimId}/resolve`,
-              {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  Authorization: `Bearer ${session.token}`,
-                },
-                body: JSON.stringify({
-                  unitId: payload.unitId,
-                  outcome: payload.outcome,
-                  reportHash: uploaded.hash,
-                  technicianNotes: payload.technicianNotes,
-                  replacementPartSerials: payload.replacementPartSerials,
-                  ...(signedTxXdr ? { signedTxXdr } : {}),
-                }),
-              },
+          if (!uploadRes.ok) {
+            const err = (await uploadRes.json().catch(() => ({}))) as { error?: string };
+            setErrorMessage(
+              `Diagnostic report upload failed (${uploadRes.status}): ${err.error ?? uploadRes.statusText}`,
             );
-            if (resolveRes.ok) {
-              const resolvedData = (await resolveRes.json()) as { sponsoredTxHash?: string };
-              setClaims((prev) =>
-                prev.map((c) =>
-                  c.claimId === payload.claimId && c.unitId === payload.unitId
-                    ? { ...c, outcome: payload.outcome, reportHash: uploaded.hash }
-                    : c,
-                ),
-              );
-              setNotice(
-                `Uploaded diagnostic report (${uploaded.hash.slice(0, 12)}...) & signed resolve_claim for Claim #${payload.claimId} (${payload.outcome})${
-                  resolvedData.sponsoredTxHash
-                    ? ` [Tx: ${resolvedData.sponsoredTxHash.slice(0, 12)}...]`
-                    : ""
-                }.`,
-              );
-              setActiveClaim(null);
-              return;
-            }
+            return;
           }
+
+          const uploaded = (await uploadRes.json()) as { hash: string };
+          const signedTxXdr = await signContractAction("resolve_claim");
+          const resolveRes = await fetch(
+            `${PUBLIC_CONFIG.apiUrl}/v1/claims/${payload.claimId}/resolve`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${session.token}`,
+              },
+              body: JSON.stringify({
+                unitId: payload.unitId,
+                outcome: payload.outcome,
+                reportHash: uploaded.hash,
+                technicianNotes: payload.technicianNotes,
+                replacementPartSerials: payload.replacementPartSerials,
+                ...(attachmentHash ? { attachmentHash } : {}),
+                ...(signedTxXdr ? { signedTxXdr } : {}),
+              }),
+            },
+          );
+          if (!resolveRes.ok) {
+            const err = (await resolveRes.json().catch(() => ({}))) as { error?: string };
+            setErrorMessage(
+              `Claim resolution failed (${resolveRes.status}): ${err.error ?? resolveRes.statusText}`,
+            );
+            return;
+          }
+
+          const resolvedData = (await resolveRes.json()) as { sponsoredTxHash?: string };
+          setClaims((prev) =>
+            prev.map((c) =>
+              c.claimId === payload.claimId && c.unitId === payload.unitId
+                ? { ...c, outcome: payload.outcome, reportHash: uploaded.hash }
+                : c,
+            ),
+          );
+          setNotice(
+            `Uploaded diagnostic report (${uploaded.hash.slice(0, 12)}...)${
+              attachmentHash ? ` & attachment (${attachmentHash.slice(0, 12)}...)` : ""
+            } & signed resolve_claim for Claim #${payload.claimId} (${payload.outcome})${
+              resolvedData.sponsoredTxHash
+                ? ` [Tx: ${resolvedData.sponsoredTxHash.slice(0, 12)}...]`
+                : ""
+            }.`,
+          );
+          setActiveClaim(null);
+          return;
         } catch {
           // Offline fallback
         }
@@ -261,6 +308,15 @@ export default function ServiceCenterPage() {
         </button>
       </div>
 
+      {errorMessage && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900"
+        >
+          {errorMessage}
+        </div>
+      )}
+
       {notice && (
         <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900 dark:border-blue-800 dark:bg-blue-950/60 dark:text-blue-200">
           {notice}
@@ -268,7 +324,9 @@ export default function ServiceCenterPage() {
       )}
 
       <div className="space-y-4">
-        {filteredClaims.length === 0 ? (
+        {isLoading ? (
+          <TableSkeleton rows={3} columns={4} />
+        ) : filteredClaims.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">
             {t("service.emptyQueue")}
           </div>

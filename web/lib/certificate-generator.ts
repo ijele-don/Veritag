@@ -1,3 +1,5 @@
+import { generateQrSvg } from "@veritag/sdk";
+
 export interface WarrantyCertificateData {
   unitId: string;
   model: string;
@@ -10,6 +12,16 @@ export interface WarrantyCertificateData {
   expiresAt: string;
   warrantyDaysRemaining: number;
   claimsUsed: number;
+  verifyUrl?: string;
+}
+
+function buildVerifyUrl(data: WarrantyCertificateData): string {
+  if (data.verifyUrl) return data.verifyUrl;
+  const origin =
+    typeof window !== "undefined" && window.location?.origin
+      ? window.location.origin
+      : "https://veritag.io";
+  return `${origin}/v/${encodeURIComponent(data.brandDomain)}/${encodeURIComponent(data.unitId)}/${encodeURIComponent(data.serial)}`;
 }
 
 function escapeXml(value: string): string {
@@ -22,7 +34,28 @@ function escapeXml(value: string): string {
 }
 
 function escapePdfText(value: string): string {
-  return value.replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)");
+  const normalized = value
+    .normalize("NFC")
+    .replace(/[\u2014\u2013]/g, "-")
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/\u2026/g, "...");
+  let out = "";
+  for (const ch of normalized) {
+    const code = ch.codePointAt(0) ?? 63;
+    if (ch === "\\" || ch === "(" || ch === ")") {
+      out += `\\${ch}`;
+    } else if (code >= 0x20 && code <= 0x7e) {
+      out += ch;
+    } else if (code >= 0xa0 && code <= 0xff) {
+      out += `\\${code.toString(8).padStart(3, "0")}`;
+    } else if (code === 0x0a || code === 0x0d || code === 0x09) {
+      out += " ";
+    } else {
+      out += "?";
+    }
+  }
+  return out;
 }
 
 /**
@@ -105,6 +138,14 @@ export function buildCertificateSvg(data: WarrantyCertificateData): string {
   const txDisplay = data.txHash ?? "Anchored on Stellar Soroban Mainnet/Testnet";
   const contractDisplay = data.contractId ?? "VeritagRegistry (Soroban)";
   const guilloche = buildGuillocheSvgPaths(width, height);
+  const verifyUrl = buildVerifyUrl(data);
+  const qrSvg = generateQrSvg(verifyUrl, {
+    size: 96,
+    margin: 1,
+    darkColor: "#0f172a",
+    lightColor: "#ffffff",
+    label: `Verify ${data.serial}`,
+  });
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">
@@ -180,6 +221,14 @@ export function buildCertificateSvg(data: WarrantyCertificateData): string {
   <text x="100" y="722" font-family="system-ui, sans-serif" font-size="12" fill="#64748b">
     Certificate Generated: ${escapeXml(issuedDate)}
   </text>
+
+  <g transform="translate(${width - 340}, 656)">
+    <rect x="-4" y="-4" width="104" height="104" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1" />
+    ${qrSvg}
+    <text x="48" y="114" text-anchor="middle" font-family="system-ui, sans-serif" font-size="9" font-weight="bold" fill="#64748b">
+      SCAN TO VERIFY
+    </text>
+  </g>
 
   <circle cx="${width - 175}" cy="705" r="46" fill="none" stroke="#92400e" stroke-width="2" />
   <circle cx="${width - 175}" cy="705" r="39" fill="none" stroke="#b45309" stroke-width="1" stroke-dasharray="4 3" />
@@ -287,33 +336,81 @@ export function buildCertificatePdfBytes(data: WarrantyCertificateData): Uint8Ar
   );
   commands.push("ET");
 
+  // Embed vector QR code linking to /v/... verification URL
+  const verifyUrl = buildVerifyUrl(data);
+  const qrSvg = generateQrSvg(verifyUrl, { margin: 1 });
+  const vbMatch = /viewBox="0 0 (\d+) (\d+)"/.exec(qrSvg);
+  const pathMatch = /d="([^"]+)"/.exec(qrSvg);
+  if (vbMatch && pathMatch) {
+    const viewBoxSize = Number(vbMatch[1]);
+    const qrX = 696;
+    const qrY = 58;
+    const qrSize = 72;
+    const scale = qrSize / viewBoxSize;
+
+    commands.push(`1 1 1 rg ${qrX} ${qrY} ${qrSize} ${qrSize} re f`);
+    commands.push(`0.796 0.835 0.882 RG 0.6 w ${qrX} ${qrY} ${qrSize} ${qrSize} re S`);
+    commands.push("0.059 0.090 0.165 rg");
+
+    const moduleRegex = /M(\d+),(\d+)h1v1h-1z/g;
+    let m: RegExpExecArray | null;
+    while ((m = moduleRegex.exec(pathMatch[1])) !== null) {
+      const col = Number(m[1]);
+      const row = Number(m[2]);
+      const px = qrX + col * scale;
+      const py = qrY + qrSize - (row + 1) * scale;
+      commands.push(`${px.toFixed(2)} ${py.toFixed(2)} ${scale.toFixed(2)} ${scale.toFixed(2)} re f`);
+    }
+
+    commands.push("BT");
+    commands.push(`/F2 7 Tf 0.392 0.455 0.545 rg ${qrX + 8} ${qrY - 10} Td (SCAN TO VERIFY) Tj`);
+    commands.push("ET");
+  }
+
+  const encoder = new TextEncoder();
   const streamBody = commands.join("\n");
+  const streamByteLength = encoder.encode(streamBody).byteLength;
   const objects: string[] = [
     "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
     "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
     `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW.toFixed(2)} ${pageH.toFixed(2)}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R >> >> >>\nendobj\n`,
-    `4 0 obj\n<< /Length ${streamBody.length} >>\nstream\n${streamBody}\nendstream\nendobj\n`,
-    "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
-    "6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n",
-    "7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>\nendobj\n",
+    `4 0 obj\n<< /Length ${streamByteLength} >>\nstream\n${streamBody}\nendstream\nendobj\n`,
+    "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n",
+    "6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n",
+    "7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>\nendobj\n",
   ];
 
-  let pdf = "%PDF-1.4\n";
+  const chunks: Uint8Array[] = [];
+  let byteOffset = 0;
+  const pushChunk = (text: string) => {
+    const bytes = encoder.encode(text);
+    chunks.push(bytes);
+    byteOffset += bytes.byteLength;
+  };
+
+  pushChunk("%PDF-1.4\n");
   const offsets: number[] = [0];
   for (const obj of objects) {
-    offsets.push(pdf.length);
-    pdf += obj;
+    offsets.push(byteOffset);
+    pushChunk(obj);
   }
 
-  const xrefStart = pdf.length;
-  pdf += `xref\n0 ${objects.length + 1}\n`;
-  pdf += "0000000000 65535 f \n";
+  const xrefStart = byteOffset;
+  pushChunk(`xref\n0 ${objects.length + 1}\n`);
+  pushChunk("0000000000 65535 f \n");
   for (let i = 1; i < offsets.length; i++) {
-    pdf += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+    pushChunk(`${String(offsets[i]).padStart(10, "0")} 00000 n \n`);
   }
-  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
+  pushChunk(`trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`);
 
-  return new TextEncoder().encode(pdf);
+  const totalLength = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+  const result = new Uint8Array(totalLength);
+  let pos = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, pos);
+    pos += chunk.byteLength;
+  }
+  return result;
 }
 
 /**

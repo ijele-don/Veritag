@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { MetricCardSkeleton } from "@/components/MetricCardSkeleton";
 import { PasskeyOnboardingModal } from "@/components/PasskeyOnboardingModal";
 import { TableSkeleton } from "@/components/TableSkeleton";
@@ -8,6 +9,7 @@ import { TransferCountdownCard } from "@/components/TransferCountdownCard";
 import { WarrantyCertificate } from "@/components/WarrantyCertificate";
 import { useI18n } from "@/lib/i18n";
 import { PUBLIC_CONFIG } from "@/lib/stellar";
+import type { BackupPasskeyCredential } from "@/lib/passkey";
 import { useWallet } from "@/lib/wallet-context";
 
 interface OwnedProductItem {
@@ -32,18 +34,29 @@ const INITIAL_PRODUCTS: OwnedProductItem[] = [
   },
 ];
 
-export default function OwnerPortalPage() {
+function OwnerPortalContent() {
   const { t } = useI18n();
-  const { session, connectPasskey, connectRoleKeypair, signContractAction } = useWallet();
+  const searchParams = useSearchParams();
+  const {
+    session,
+    connectPasskey,
+    connectRoleKeypair,
+    addBackupPasskey,
+    removeBackupPasskey,
+    signContractAction,
+  } = useWallet();
   const [products, setProducts] = useState<OwnedProductItem[]>(INITIAL_PRODUCTS);
-  const [transferCode, setTransferCode] = useState<string | null>(null);
-  const [transferExpiresAt, setTransferExpiresAt] = useState<number | null>(null);
+  const [transferOffers, setTransferOffers] = useState<
+    Record<string, { code: string; expiresAt: number }>
+  >({});
   const [redeemUnitId, setRedeemUnitId] = useState("");
   const [redeemCode, setRedeemCode] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
   const [selectedCertUnit, setSelectedCertUnit] = useState<OwnedProductItem | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [passkeyOnboardingOpen, setPasskeyOnboardingOpen] = useState(false);
+  const [backupLabel, setBackupLabel] = useState("Backup Device Passkey");
+  const [backupPasskeys, setBackupPasskeys] = useState<BackupPasskeyCredential[]>([]);
 
   const loadOwnerUnits = useCallback(async (address: string, token: string) => {
     setIsLoading(true);
@@ -82,18 +95,61 @@ export default function OwnerPortalPage() {
   }, []);
 
   useEffect(() => {
+    const redeemParam = searchParams.get("redeem");
+    const unitIdParam = searchParams.get("unitId");
+    if (redeemParam) {
+      setRedeemCode(redeemParam);
+    }
+    if (unitIdParam) {
+      setRedeemUnitId(unitIdParam);
+    }
+  }, [searchParams]);
+
+  useEffect(() => {
     if (session?.address && session?.token) {
       void loadOwnerUnits(session.address, session.token);
     }
   }, [session?.address, session?.token, loadOwnerUnits]);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    const redeemParam = new URLSearchParams(window.location.search).get("redeem");
+    const redeemParam = searchParams.get("redeem");
+    const unitIdParam = searchParams.get("unitId");
     if (redeemParam) {
       setRedeemCode(redeemParam);
     }
-  }, []);
+    if (unitIdParam) {
+      setRedeemUnitId(unitIdParam);
+    }
+  }, [searchParams]);
+
+  useEffect(() => {
+    if (!session?.address || session.walletType !== "passkey") {
+      setBackupPasskeys([]);
+      return;
+    }
+    try {
+      const raw = localStorage.getItem(`veritag_backup_passkeys_${session.address}`);
+      setBackupPasskeys(raw ? (JSON.parse(raw) as BackupPasskeyCredential[]) : []);
+    } catch {
+      setBackupPasskeys([]);
+    }
+  }, [session?.address, session?.walletType]);
+
+  async function handleAddBackupPasskey() {
+    const added = await addBackupPasskey(backupLabel.trim() || "Backup Device Passkey");
+    if (added) {
+      setBackupPasskeys((prev) => [...prev, added]);
+      setFeedback(`Added backup recovery passkey "${added.label}" (${added.credentialId.slice(0, 12)}...).`);
+    }
+  }
+
+  async function handleRemoveBackupPasskey(credentialId: string) {
+    const removed = await removeBackupPasskey(credentialId);
+    if (removed) {
+      setBackupPasskeys((prev) => prev.filter((b) => b.credentialId !== credentialId));
+      setFeedback(`Removed backup recovery passkey ${credentialId.slice(0, 12)}...`);
+    }
+  }
 
   async function handleConnectPasskey() {
     const connected = await connectPasskey("Veritag Owner Passkey");
@@ -123,8 +179,13 @@ export default function OwnerPortalPage() {
             transferCode: string;
             sponsoredTxHash?: string;
           };
-          setTransferCode(data.transferCode);
-          setTransferExpiresAt(Math.floor(Date.now() / 1000) + 86_400);
+          setTransferOffers((prev) => ({
+            ...prev,
+            [unitId]: {
+              code: data.transferCode,
+              expiresAt: Math.floor(Date.now() / 1000) + 86_400,
+            },
+          }));
           setFeedback(
             `Signed & generated 24-hour one-time resale code anchored to your unit.${
               data.sponsoredTxHash ? ` [Tx: ${data.sponsoredTxHash.slice(0, 12)}...]` : ""
@@ -137,11 +198,48 @@ export default function OwnerPortalPage() {
       }
     }
     const code = `XFER-${unitId.slice(0, 4).toUpperCase()}-${Math.floor(100000 + Math.random() * 900000)}`;
-    setTransferCode(code);
-    setTransferExpiresAt(Math.floor(Date.now() / 1000) + 86_400);
+    setTransferOffers((prev) => ({
+      ...prev,
+      [unitId]: {
+        code,
+        expiresAt: Math.floor(Date.now() / 1000) + 86_400,
+      },
+    }));
     setFeedback(
       "Generated 24-hour one-time resale code. Share this with the buyer to transfer ownership and remaining warranty.",
     );
+  }
+
+  async function handleCancelTransferOffer(unitId: string) {
+    if (session?.token) {
+      try {
+        const signedTxXdr = await signContractAction("cancel_transfer_offer");
+        const res = await fetch(`${PUBLIC_CONFIG.apiUrl}/v1/transfer/offer`, {
+          method: "DELETE",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.token}`,
+          },
+          body: JSON.stringify({
+            unitId,
+            ...(signedTxXdr ? { signedTxXdr } : {}),
+          }),
+        });
+        if (!res.ok && res.status !== 404) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          setFeedback(`Cancel offer failed: ${err.error ?? res.statusText}`);
+          return;
+        }
+      } catch {
+        // Offline fallback — clear local offer
+      }
+    }
+    setTransferOffers((prev) => {
+      const next = { ...prev };
+      delete next[unitId];
+      return next;
+    });
+    setFeedback(`Cancelled resale transfer offer for unit ${unitId.slice(0, 12)}...`);
   }
 
   async function handleRedeemSubmit(e: React.FormEvent) {
@@ -284,11 +382,19 @@ export default function OwnerPortalPage() {
                 </div>
               </div>
 
-              {transferCode && (
+              {transferOffers[item.unitId] && (
                 <TransferCountdownCard
-                  transferCode={transferCode}
-                  expiresAt={transferExpiresAt ?? undefined}
-                  onExpired={() => setTransferCode(null)}
+                  unitId={item.unitId}
+                  transferCode={transferOffers[item.unitId].code}
+                  expiresAt={transferOffers[item.unitId].expiresAt}
+                  onExpired={() =>
+                    setTransferOffers((prev) => {
+                      const next = { ...prev };
+                      delete next[item.unitId];
+                      return next;
+                    })
+                  }
+                  onCancel={() => handleCancelTransferOffer(item.unitId)}
                 />
               )}
             </div>
@@ -296,45 +402,110 @@ export default function OwnerPortalPage() {
           )}
         </div>
 
-        <form
-          onSubmit={handleRedeemSubmit}
-          className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4 h-fit dark:border-slate-800 dark:bg-slate-900"
-        >
-          <h2 className="text-base font-bold text-slate-900">{t("ownership.redeemTitle")}</h2>
-          <p className="text-xs text-slate-500">{t("ownership.redeemSubtitle")}</p>
-          <div>
-            <label className="block text-xs font-semibold uppercase text-slate-600">
-              {t("ownership.unitIdLabel")}
-            </label>
-            <input
-              type="text"
-              required
-              placeholder="64-char hex unit ID"
-              value={redeemUnitId}
-              onChange={(e) => setRedeemUnitId(e.target.value)}
-              className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-semibold uppercase text-slate-600">
-              {t("ownership.transferCodeInputLabel")}
-            </label>
-            <input
-              type="text"
-              required
-              placeholder="XFER-XXXX-XXXXXX"
-              value={redeemCode}
-              onChange={(e) => setRedeemCode(e.target.value)}
-              className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
-          </div>
-          <button
-            type="submit"
-            className="w-full rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500"
+        <div className="space-y-6">
+          <form
+            onSubmit={handleRedeemSubmit}
+            className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4 h-fit dark:border-slate-800 dark:bg-slate-900"
           >
-            {t("ownership.redeemButton")}
-          </button>
-        </form>
+            <h2 className="text-base font-bold text-slate-900">{t("ownership.redeemTitle")}</h2>
+            <p className="text-xs text-slate-500">{t("ownership.redeemSubtitle")}</p>
+            <div>
+              <label className="block text-xs font-semibold uppercase text-slate-600">
+                {t("ownership.unitIdLabel")}
+              </label>
+              <input
+                type="text"
+                required
+                placeholder="64-char hex unit ID"
+                value={redeemUnitId}
+                onChange={(e) => setRedeemUnitId(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold uppercase text-slate-600">
+                {t("ownership.transferCodeInputLabel")}
+              </label>
+              <input
+                type="text"
+                required
+                placeholder="XFER-XXXX-XXXXXX"
+                value={redeemCode}
+                onChange={(e) => setRedeemCode(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+            <button
+              type="submit"
+              className="w-full rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500"
+            >
+              {t("ownership.redeemButton")}
+            </button>
+          </form>
+
+          {session?.walletType === "passkey" && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4 dark:border-slate-800 dark:bg-slate-900">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">Manage Recovery Passkeys</h2>
+                <p className="text-xs text-slate-500">
+                  Register a backup passkey signer (<span className="font-mono">add_signer</span>)
+                  so you never lose access to your smart wallet if your primary device is lost.
+                </p>
+              </div>
+
+              {session.credentialId && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs">
+                  <div className="font-semibold text-emerald-900">Primary Passkey</div>
+                  <div className="truncate font-mono text-[11px] text-emerald-700">
+                    {session.credentialId}
+                  </div>
+                </div>
+              )}
+
+              {backupPasskeys.length > 0 && (
+                <ul className="space-y-2">
+                  {backupPasskeys.map((bp) => (
+                    <li
+                      key={bp.credentialId}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-800">{bp.label}</div>
+                        <div className="truncate font-mono text-[11px] text-slate-500">
+                          {bp.credentialId}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleRemoveBackupPasskey(bp.credentialId)}
+                        className="shrink-0 rounded-lg px-2 py-1 text-xs font-semibold text-rose-600 hover:bg-rose-50"
+                      >
+                        Remove
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              <div className="space-y-2">
+                <input
+                  type="text"
+                  value={backupLabel}
+                  onChange={(e) => setBackupLabel(e.target.value)}
+                  placeholder="Backup passkey label"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleAddBackupPasskey()}
+                  className="w-full rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                >
+                  Add Backup Passkey
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       <WarrantyClaimForm
@@ -374,5 +545,20 @@ export default function OwnerPortalPage() {
         onClose={() => setPasskeyOnboardingOpen(false)}
       />
     </div>
+  );
+}
+
+export default function OwnerPortalPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="mx-auto max-w-5xl px-4 py-10 space-y-8 sm:px-6">
+          <MetricCardSkeleton count={2} />
+          <TableSkeleton rows={3} columns={3} />
+        </div>
+      }
+    >
+      <OwnerPortalContent />
+    </Suspense>
   );
 }

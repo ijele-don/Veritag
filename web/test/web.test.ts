@@ -8,7 +8,12 @@ import {
   buildCertificatePdfBytes,
   buildCertificateSvg,
 } from "../lib/certificate-generator.js";
-import { registerPasskeySmartWallet } from "../lib/passkey.js";
+import {
+  authenticateExistingPasskey,
+  registerPasskeySmartWallet,
+} from "../lib/passkey.js";
+import { encodeBase64Bytes, encodeUtf8Base64 } from "../components/ClaimResolutionModal.js";
+import { TransferCountdownCard } from "../components/TransferCountdownCard.js";
 
 vi.mock("canvas-confetti", () => ({
   default: {
@@ -772,5 +777,183 @@ describe("#298 BatchUploadWizard chunked hashing & sample CSV", () => {
   it("renders a Download Sample CSV button in the upload step", () => {
     render(React.createElement(BatchUploadWizard, { onCommit: vi.fn() }));
     expect(screen.getByRole("button", { name: /Download Sample CSV/i })).toBeTruthy();
+  });
+});
+
+// ─── #302 TransferCountdownCard unitId deep-link & Cancel Offer ───────────────
+
+describe("#302 TransferCountdownCard deep-link & cancellation", () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("includes unitId in Share Link URL when unitId is provided", async () => {
+    const written: string[] = [];
+    vi.stubGlobal("navigator", {
+      clipboard: {
+        writeText: vi.fn((text: string) => {
+          written.push(text);
+          return Promise.resolve();
+        }),
+      },
+    });
+
+    render(
+      React.createElement(TransferCountdownCard, {
+        unitId: "unit-abc-123",
+        transferCode: "XFER-AB12-987654",
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Share Link" }));
+    await waitFor(() => expect(written.length).toBe(1));
+    const parsed = new URL(written[0]);
+    expect(parsed.pathname).toBe("/owner");
+    expect(parsed.searchParams.get("redeem")).toBe("XFER-AB12-987654");
+    expect(parsed.searchParams.get("unitId")).toBe("unit-abc-123");
+  });
+
+  it("renders Cancel Offer button and invokes onCancel when clicked", async () => {
+    const onCancel = vi.fn().mockResolvedValue(undefined);
+    render(
+      React.createElement(TransferCountdownCard, {
+        unitId: "unit-abc-123",
+        transferCode: "XFER-AB12-987654",
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        onCancel,
+      }),
+    );
+
+    const cancelBtn = screen.getByRole("button", { name: "Cancel Offer" });
+    fireEvent.click(cancelBtn);
+    await waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
+  });
+});
+
+// ─── #305 PDF UTF-8 byte-length / xref & QR code embedding ────────────────────
+
+describe("#305 Warranty Certificate UTF-8 PDF & QR code", () => {
+  const sampleData = {
+    unitId: "55aa66bb77cc88dd99ee00ff112233445566778899aabbccddeeff0011223344",
+    model: "Chronos Édition Spéciale — Zürich üöä 日本語",
+    serial: "CH-2026-ÜMLAUT-01",
+    brandDomain: "chronos-watches.swiss",
+    ownerAddress: "CBSXBQY7CQXBQY7CQXBQY7CQXBQY7CQXBQY7CQXBQY7CQXBQY7CQXB",
+    expiresAt: "2028-12-31",
+    warrantyDaysRemaining: 730,
+    claimsUsed: 0,
+  };
+
+  it("embeds a /v/... verification QR code in SVG", () => {
+    const svg = buildCertificateSvg(sampleData);
+    expect(svg).toContain("data-qr-payload=");
+    expect(svg).toContain("/v/chronos-watches.swiss/");
+    expect(svg).toContain("SCAN TO VERIFY");
+  });
+
+  it("produces valid %PDF-1.4 with exact UTF-8 byte xref offsets for accented/special chars", () => {
+    const bytes = buildCertificatePdfBytes(sampleData);
+    const decoded = new TextDecoder().decode(bytes);
+
+    expect(decoded.startsWith("%PDF-1.4\n")).toBe(true);
+    expect(decoded.endsWith("%%EOF\n")).toBe(true);
+
+    // Verify startxref points to exact byte offset of "xref\n"
+    const startxrefMatch = /startxref\n(\d+)\n%%EOF\n$/.exec(decoded);
+    expect(startxrefMatch).not.toBeNull();
+    const startxrefOffset = Number(startxrefMatch![1]);
+    expect(new TextDecoder().decode(bytes.slice(startxrefOffset, startxrefOffset + 5))).toBe("xref\n");
+
+    // Verify every xref entry offset points to "<n> 0 obj"
+    const xrefSection = decoded.slice(startxrefOffset);
+    const entryMatches = Array.from(xrefSection.matchAll(/^(\d{10}) 00000 n $/gm));
+    expect(entryMatches.length).toBe(7);
+    entryMatches.forEach((m, idx) => {
+      const offset = Number(m[1]);
+      const sliceHead = new TextDecoder().decode(bytes.slice(offset, offset + 12));
+      expect(sliceHead.startsWith(`${idx + 1} 0 obj\n`)).toBe(true);
+    });
+  });
+});
+
+// ─── #304 UTF-8 safe base64 encoding ──────────────────────────────────────────
+
+describe("#304 UTF-8 safe base64 encoder", () => {
+  it("encodes Unicode diagnostic notes (accents, umlauts, CJK) without InvalidCharacterError", () => {
+    const notes = "Zürich — Édition Spéciale: 検査完了 (üöä)";
+    const b64 = encodeUtf8Base64(notes);
+    const binary = atob(b64);
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    expect(new TextDecoder().decode(bytes)).toBe(notes);
+  });
+
+  it("encodes binary byte arrays across chunk boundaries", () => {
+    const sample = new Uint8Array([0, 127, 128, 255, 42]);
+    const b64 = encodeBase64Bytes(sample);
+    const binary = atob(b64);
+    const roundTrip = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    expect(Array.from(roundTrip)).toEqual(Array.from(sample));
+  });
+});
+
+// ─── #306 Existing passkey authentication ──────────────────────────────────────
+
+describe("#306 authenticateExistingPasskey", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("restores an existing C... smart wallet session via navigator.credentials.get and backend verify", async () => {
+    const fakeSig = new Uint8Array([
+      0x30, 0x44, 0x02, 0x20, ...new Array(32).fill(0x11), 0x02, 0x20, ...new Array(32).fill(0x22),
+    ]);
+
+    vi.stubGlobal("navigator", {
+      credentials: {
+        get: vi.fn().mockResolvedValue({
+          id: "cred-existing-1",
+          response: {
+            authenticatorData: new Uint8Array([1, 2, 3]).buffer,
+            clientDataJSON: new TextEncoder().encode('{"type":"webauthn.get"}').buffer,
+            signature: fakeSig.buffer,
+          },
+        }),
+      },
+    });
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          wallet: {
+            credentialId: "cred-existing-1",
+            walletAddress: "CBSXBQY7CQXBQY7CQXBQY7CQXBQY7CQXBQY7CQXBQY7CQXBQY7CQXB",
+            publicKeyHex: "04" + "ab".repeat(64),
+          },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          nonce: "nonce-12345678",
+          challengeHashHex: "aa".repeat(32),
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          token: "jwt-restored-token",
+        }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const cred = await authenticateExistingPasskey();
+    expect(cred.credentialId).toBe("cred-existing-1");
+    expect(cred.stellarSmartAddress).toBe("CBSXBQY7CQXBQY7CQXBQY7CQXBQY7CQXBQY7CQXBQY7CQXBQY7CQXB");
+    expect(cred.token).toBe("jwt-restored-token");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });

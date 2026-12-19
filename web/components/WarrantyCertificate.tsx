@@ -17,13 +17,25 @@ export function WarrantyCertificate({ data, onClose }: WarrantyCertificateProps)
   const [exporting, setExporting] = useState<"png" | "pdf" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const svgMarkup = useMemo(() => buildCertificateSvg(data), [data]);
+  const certData = useMemo<WarrantyCertificateData>(
+    () => ({
+      ...data,
+      verifyUrl:
+        data.verifyUrl ??
+        (typeof window !== "undefined"
+          ? `${window.location.origin}/v/${encodeURIComponent(data.brandDomain)}/${encodeURIComponent(data.unitId)}/${encodeURIComponent(data.serial)}`
+          : undefined),
+    }),
+    [data],
+  );
+
+  const svgMarkup = useMemo(() => buildCertificateSvg(certData), [certData]);
 
   async function handlePngDownload() {
     setExporting("png");
     setError(null);
     try {
-      await downloadCertificatePng(data);
+      await downloadCertificatePng(certData);
     } catch (err) {
       setError(err instanceof Error ? err.message : "PNG export failed");
     } finally {
@@ -35,7 +47,7 @@ export function WarrantyCertificate({ data, onClose }: WarrantyCertificateProps)
     setExporting("pdf");
     setError(null);
     try {
-      downloadCertificatePdf(data);
+      downloadCertificatePdf(certData);
     } catch (err) {
       setError(err instanceof Error ? err.message : "PDF export failed");
     } finally {
@@ -51,7 +63,7 @@ export function WarrantyCertificate({ data, onClose }: WarrantyCertificateProps)
             Certificate of Authenticity &amp; Warranty
           </h3>
           <p className="text-xs text-slate-500">
-            Formal insurance &amp; appraisal export with Guilloché security border and Stellar proof.
+            Formal insurance &amp; appraisal export with Guilloché security border, verification QR code, and Stellar proof.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

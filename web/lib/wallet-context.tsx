@@ -10,7 +10,13 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { registerPasskeySmartWallet, signWithPasskeyAssertion } from "./passkey";
+import {
+  authenticateExistingPasskey,
+  createBackupPasskeyCredential,
+  registerPasskeySmartWallet,
+  signWithPasskeyAssertion,
+  type BackupPasskeyCredential,
+} from "./passkey";
 import {
   buildUnsignedRegistryTxXdr,
   PUBLIC_CONFIG,
@@ -70,6 +76,9 @@ interface WalletContextValue {
   connectXBull: () => Promise<WalletSession | null>;
   connectAlbedo: () => Promise<WalletSession | null>;
   connectPasskey: (label?: string) => Promise<WalletSession | null>;
+  signInPasskey: (credentialId?: string) => Promise<WalletSession | null>;
+  addBackupPasskey: (label?: string) => Promise<BackupPasskeyCredential | null>;
+  removeBackupPasskey: (credentialId: string) => Promise<boolean>;
   connectRoleKeypair: (role: DemoRole) => Promise<WalletSession | null>;
   connectWallet: (
     type: WalletType,
@@ -320,6 +329,31 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     [persistSession],
   );
 
+  const signInPasskey = useCallback(
+    async (credentialId?: string): Promise<WalletSession | null> => {
+      setConnecting(true);
+      setError(null);
+      try {
+        const cred = await authenticateExistingPasskey(credentialId);
+        const next: WalletSession = {
+          address: cred.stellarSmartAddress,
+          walletType: "passkey",
+          token: cred.token ?? null,
+          label: "Passkey Smart Account (secp256r1)",
+          credentialId: cred.credentialId,
+        };
+        persistSession(next);
+        return next;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Passkey sign-in failed");
+        return null;
+      } finally {
+        setConnecting(false);
+      }
+    },
+    [persistSession],
+  );
+
   const connectRoleKeypair = useCallback(
     async (role: DemoRole): Promise<WalletSession | null> => {
       setConnecting(true);
@@ -438,6 +472,65 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     [session],
   );
 
+  const addBackupPasskey = useCallback(
+    async (label = "Backup Recovery Passkey"): Promise<BackupPasskeyCredential | null> => {
+      if (!session) {
+        setError("Connect a wallet session before adding a backup passkey");
+        return null;
+      }
+      setConnecting(true);
+      setError(null);
+      try {
+        const backup = await createBackupPasskeyCredential(label);
+        await signContractAction("add_signer", [
+          xdr.ScVal.scvBytes(Buffer.from(backup.credentialId, "utf8")),
+          xdr.ScVal.scvBytes(Buffer.from(backup.publicKeyHex, "hex")),
+        ]);
+        const storageKey = `veritag_backup_passkeys_${session.address}`;
+        const existing = JSON.parse(
+          localStorage.getItem(storageKey) ?? "[]",
+        ) as BackupPasskeyCredential[];
+        localStorage.setItem(storageKey, JSON.stringify([...existing, backup]));
+        return backup;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to add backup passkey");
+        return null;
+      } finally {
+        setConnecting(false);
+      }
+    },
+    [session, signContractAction],
+  );
+
+  const removeBackupPasskey = useCallback(
+    async (credentialId: string): Promise<boolean> => {
+      if (!session) {
+        setError("Connect a wallet session before removing a backup passkey");
+        return false;
+      }
+      setConnecting(true);
+      setError(null);
+      try {
+        await signContractAction("remove_signer", [
+          xdr.ScVal.scvBytes(Buffer.from(credentialId, "utf8")),
+        ]);
+        const storageKey = `veritag_backup_passkeys_${session.address}`;
+        const existing = JSON.parse(
+          localStorage.getItem(storageKey) ?? "[]",
+        ) as BackupPasskeyCredential[];
+        const updated = existing.filter((b) => b.credentialId !== credentialId);
+        localStorage.setItem(storageKey, JSON.stringify(updated));
+        return true;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to remove backup passkey");
+        return false;
+      } finally {
+        setConnecting(false);
+      }
+    },
+    [session, signContractAction],
+  );
+
   const connectWallet = useCallback(
     async (
       type: WalletType,
@@ -476,6 +569,9 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         connectXBull,
         connectAlbedo,
         connectPasskey,
+        signInPasskey,
+        addBackupPasskey,
+        removeBackupPasskey,
         connectRoleKeypair,
         connectWallet,
         signContractAction,

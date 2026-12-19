@@ -1,7 +1,43 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useFocusTrap } from "@/lib/use-focus-trap";
+
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB
+const ALLOWED_ATTACHMENT_MIMES = new Set([
+  "application/pdf",
+  "image/png",
+  "image/jpeg",
+]);
+
+export function encodeBase64Bytes(bytes: Uint8Array): string {
+  const CHUNK_SIZE = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    const chunk = bytes.subarray(i, i + CHUNK_SIZE);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+export function encodeUtf8Base64(text: string): string {
+  return encodeBase64Bytes(new TextEncoder().encode(text));
+}
+
+async function computeSha256Hex(buffer: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", buffer);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+export interface ClaimAttachment {
+  fileName: string;
+  mime: "application/pdf" | "image/png" | "image/jpeg";
+  size: number;
+  sha256: string;
+  contentBase64: string;
+}
 
 export type ClaimOutcome =
   | "Approved"
@@ -60,6 +96,7 @@ export interface ClaimResolutionPayload {
   outcome: ClaimOutcome;
   technicianNotes: string;
   replacementPartSerials: string[];
+  attachment?: ClaimAttachment;
 }
 
 export function parseReplacementSerials(raw: string): string[] {
@@ -79,6 +116,11 @@ export function buildDiagnosticReportText(payload: ClaimResolutionPayload): stri
   ];
   if (payload.replacementPartSerials.length > 0) {
     lines.push(`Replacement Part Serials: ${payload.replacementPartSerials.join(", ")}`);
+  }
+  if (payload.attachment) {
+    lines.push(
+      `Diagnostic Attachment: ${payload.attachment.fileName} (${payload.attachment.mime}, SHA-256: ${payload.attachment.sha256})`,
+    );
   }
   return lines.join("\n");
 }
@@ -100,7 +142,59 @@ export function ClaimResolutionModal({
   const [outcome, setOutcome] = useState<ClaimOutcome>("Approved");
   const [technicianNotes, setTechnicianNotes] = useState("");
   const [replacementSerialsInput, setReplacementSerialsInput] = useState("");
+  const [attachment, setAttachment] = useState<ClaimAttachment | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (previewUrl) {
+        URL.revokeObjectURL(previewUrl);
+      }
+    };
+  }, [previewUrl]);
+
+  function clearAttachment() {
+    if (previewUrl) {
+      URL.revokeObjectURL(previewUrl);
+    }
+    setPreviewUrl(null);
+    setAttachment(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+  }
+
+  async function processAttachmentFile(file: File) {
+    if (!ALLOWED_ATTACHMENT_MIMES.has(file.type)) {
+      setValidationError("Only PDF, PNG, and JPEG attachments are supported.");
+      return;
+    }
+    if (file.size === 0 || file.size > MAX_ATTACHMENT_BYTES) {
+      setValidationError("Attachment size must be between 1 byte and 10 MB.");
+      return;
+    }
+
+    setValidationError(null);
+    const buffer = await file.arrayBuffer();
+    const sha256 = await computeSha256Hex(buffer);
+    const contentBase64 = encodeBase64Bytes(new Uint8Array(buffer));
+
+    if (previewUrl) {
+      URL.revokeObjectURL(previewUrl);
+    }
+    const nextPreview = file.type.startsWith("image/") ? URL.createObjectURL(file) : null;
+    setPreviewUrl(nextPreview);
+    setAttachment({
+      fileName: file.name,
+      mime: file.type as ClaimAttachment["mime"],
+      size: file.size,
+      sha256,
+      contentBase64,
+    });
+  }
 
   useFocusTrap(true, dialogRef, onClose);
 
@@ -117,6 +211,7 @@ export function ClaimResolutionModal({
       outcome,
       technicianNotes: technicianNotes.trim(),
       replacementPartSerials: parseReplacementSerials(replacementSerialsInput),
+      ...(attachment ? { attachment } : {}),
     });
   }
 
@@ -228,6 +323,96 @@ export function ClaimResolutionModal({
               placeholder="e.g. PART-MVT-9912, PART-SEAL-4401"
               className="mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900"
             />
+          </div>
+
+          <div>
+            <label
+              htmlFor="diagnostic-attachment-input"
+              className="block text-xs font-semibold text-slate-700"
+            >
+              Diagnostic Attachment (optional: PDF, PNG, JPEG up to 10 MB)
+            </label>
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDragging(false);
+                const dropped = e.dataTransfer.files?.[0];
+                if (dropped) {
+                  void processAttachmentFile(dropped);
+                }
+              }}
+              className={`mt-1.5 rounded-xl border-2 border-dashed p-3.5 text-center transition ${
+                isDragging
+                  ? "border-blue-500 bg-blue-50"
+                  : "border-slate-300 bg-slate-50 hover:border-slate-400"
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                id="diagnostic-attachment-input"
+                type="file"
+                accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
+                onChange={(e) => {
+                  const selected = e.target.files?.[0];
+                  if (selected) {
+                    void processAttachmentFile(selected);
+                  }
+                }}
+                className="sr-only"
+              />
+              {!attachment ? (
+                <div className="space-y-1">
+                  <p className="text-xs text-slate-600">
+                    Drag &amp; drop a diagnostic PDF or inspection photo, or{" "}
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="font-semibold text-blue-600 hover:underline"
+                    >
+                      browse files
+                    </button>
+                  </p>
+                  <p className="text-[11px] text-slate-400">PDF, PNG, JPEG · Max 10 MB</p>
+                </div>
+              ) : (
+                <div className="flex items-start gap-3 text-left">
+                  {previewUrl ? (
+                    <img
+                      src={previewUrl}
+                      alt={attachment.fileName}
+                      className="h-14 w-14 shrink-0 rounded-lg border border-slate-200 object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-xs font-bold text-rose-700">
+                      PDF
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <p className="truncate text-xs font-semibold text-slate-800">
+                      {attachment.fileName}
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      {attachment.mime} · {(attachment.size / 1024).toFixed(1)} KB
+                    </p>
+                    <p className="break-all font-mono text-[10px] text-slate-600">
+                      SHA-256: {attachment.sha256}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={clearAttachment}
+                    className="rounded-lg px-2 py-1 text-xs font-medium text-rose-600 hover:bg-rose-50"
+                  >
+                    Remove
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
 
           {validationError && (

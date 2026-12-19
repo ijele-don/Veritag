@@ -18,8 +18,9 @@ export function PasskeyOnboardingModal({
   onSuccess,
 }: PasskeyOnboardingModalProps) {
   const { t } = useI18n();
-  const { connectPasskey, connecting, error } = useWallet();
+  const { connectPasskey, signInPasskey, connecting, error } = useWallet();
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const [mode, setMode] = useState<"create" | "signin">("create");
   const [support, setSupport] = useState<PasskeySupportStatus | null>(null);
   const [walletLabel, setWalletLabel] = useState("Veritag Owner Passkey");
   const [localError, setLocalError] = useState<string | null>(null);
@@ -51,6 +52,17 @@ export function PasskeyOnboardingModal({
     }
   }
 
+  async function handleSignIn() {
+    setLocalError(null);
+    const session = await signInPasskey();
+    if (session) {
+      onSuccess?.(session.address);
+      onClose();
+    } else {
+      setLocalError(error ?? "Passkey sign-in did not complete. Ensure a Veritag passkey exists on this device.");
+    }
+  }
+
   return (
     <div
       ref={dialogRef}
@@ -78,6 +90,37 @@ export function PasskeyOnboardingModal({
             className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
           >
             ✕
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1">
+          <button
+            type="button"
+            onClick={() => {
+              setMode("create");
+              setLocalError(null);
+            }}
+            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              mode === "create"
+                ? "bg-white text-slate-900 shadow-sm"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            Create New Passkey Wallet
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMode("signin");
+              setLocalError(null);
+            }}
+            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              mode === "signin"
+                ? "bg-white text-slate-900 shadow-sm"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            Sign In with Existing Passkey
           </button>
         </div>
 
@@ -143,21 +186,28 @@ export function PasskeyOnboardingModal({
           <p>{t("passkey.troubleshootSteps")}</p>
         </div>
 
-        <div>
-          <label
-            htmlFor="passkey-wallet-label"
-            className="block text-xs font-semibold uppercase text-slate-600"
-          >
-            Wallet Label
-          </label>
-          <input
-            id="passkey-wallet-label"
-            type="text"
-            value={walletLabel}
-            onChange={(e) => setWalletLabel(e.target.value)}
-            className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
-          />
-        </div>
+        {mode === "create" ? (
+          <div>
+            <label
+              htmlFor="passkey-wallet-label"
+              className="block text-xs font-semibold uppercase text-slate-600"
+            >
+              Wallet Label
+            </label>
+            <input
+              id="passkey-wallet-label"
+              type="text"
+              value={walletLabel}
+              onChange={(e) => setWalletLabel(e.target.value)}
+              className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+            />
+          </div>
+        ) : (
+          <div className="rounded-xl border border-blue-200 bg-blue-50 p-3 text-xs text-blue-900">
+            Select your existing Veritag passkey when prompted to restore your{" "}
+            <span className="font-mono font-semibold">C...</span> smart wallet session.
+          </div>
+        )}
 
         {(localError || error) && (
           <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
@@ -173,14 +223,25 @@ export function PasskeyOnboardingModal({
           >
             Cancel
           </button>
-          <button
-            type="button"
-            disabled={connecting}
-            onClick={() => void handleCreate()}
-            className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
-          >
-            {connecting ? t("passkey.creatingButton") : t("passkey.createButton")}
-          </button>
+          {mode === "create" ? (
+            <button
+              type="button"
+              disabled={connecting}
+              onClick={() => void handleCreate()}
+              className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+            >
+              {connecting ? t("passkey.creatingButton") : t("passkey.createButton")}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={connecting}
+              onClick={() => void handleSignIn()}
+              className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+            >
+              {connecting ? t("passkey.creatingButton") : t("ownership.signInPasskey")}
+            </button>
+          )}
         </div>
       </div>
     </div>
