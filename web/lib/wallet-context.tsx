@@ -11,16 +11,15 @@ import {
   type ReactNode,
 } from "react";
 import {
-  authenticateExistingPasskey,
-  createBackupPasskeyCredential,
+  attachWebAuthnAssertionToXdr,
   registerPasskeySmartWallet,
   signWithPasskeyAssertion,
-  type BackupPasskeyCredential,
 } from "./passkey";
 import {
   buildUnsignedRegistryTxXdr,
   PUBLIC_CONFIG,
   requestAlbedoPublicKey,
+  signMessageWithAlbedo,
   signRegistryTxWithSecret,
   signTxWithAlbedo,
 } from "./stellar";
@@ -114,12 +113,63 @@ declare global {
       connect: (opts?: { canRequestPublicKey?: boolean; canRequestSign?: boolean }) => Promise<void>;
       getPublicKey: () => Promise<string>;
       sign: (opts: { xdr: string; network?: string; publicKey?: string }) => Promise<string>;
+      signMessage?: (
+        opts: { message: string; publicKey?: string } | string,
+      ) => Promise<string | { signedMessage: string }>;
     };
     xbull?: {
       connect?: () => Promise<void>;
       getPublicKey?: () => Promise<string>;
       sign?: (opts: { xdr: string; network?: string; publicKey?: string }) => Promise<string>;
+      signMessage?: (
+        opts: { message: string; publicKey?: string } | string,
+      ) => Promise<string | { signedMessage: string }>;
     };
+  }
+}
+
+async function authenticateWalletChallenge(
+  account: string,
+  signMessageFn?: (message: string) => Promise<string>,
+): Promise<{ token: string | null; warning: string | null }> {
+  if (!signMessageFn) {
+    return {
+      token: null,
+      warning:
+        "Wallet connected without JWT session: message signing is unsupported by this provider.",
+    };
+  }
+  try {
+    const chRes = await fetch(`${PUBLIC_CONFIG.apiUrl}/v1/auth/challenge`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ account }),
+    });
+    if (!chRes.ok) {
+      return { token: null, warning: null };
+    }
+    const challenge = (await chRes.json()) as { nonce: string; message: string };
+    const signature = await signMessageFn(challenge.message);
+    const verRes = await fetch(`${PUBLIC_CONFIG.apiUrl}/v1/auth/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ nonce: challenge.nonce, signature }),
+    });
+    if (!verRes.ok) {
+      return {
+        token: null,
+        warning: "Wallet connected, but challenge signature verification failed.",
+      };
+    }
+    const data = (await verRes.json()) as { token: string };
+    return { token: data.token, warning: null };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "";
+    if (msg.toLowerCase().includes("unsupported")) {
+      return { token: null, warning: msg };
+    }
+    // Continue with address even if backend challenge is offline
+    return { token: null, warning: null };
   }
 }
 
@@ -206,32 +256,15 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         throw new Error("Freighter did not return a public key");
       }
 
-      let token: string | null = null;
-      if (api.signMessage) {
-        try {
-          const chRes = await fetch(`${PUBLIC_CONFIG.apiUrl}/v1/auth/challenge`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ account: pubKey }),
-          });
-          if (chRes.ok) {
-            const challenge = (await chRes.json()) as { nonce: string; message: string };
-            const signed = await api.signMessage(challenge.message, { address: pubKey });
-            const signature = typeof signed === "string" ? signed : signed.signedMessage;
-            const verRes = await fetch(`${PUBLIC_CONFIG.apiUrl}/v1/auth/verify`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ nonce: challenge.nonce, signature }),
-            });
-            if (verRes.ok) {
-              const data = (await verRes.json()) as { token: string };
-              token = data.token;
+      const { token } = await authenticateWalletChallenge(
+        pubKey,
+        api.signMessage
+          ? async (message) => {
+              const signed = await api.signMessage!(message, { address: pubKey });
+              return typeof signed === "string" ? signed : signed.signedMessage;
             }
-          }
-        } catch {
-          // Continue with address even if backend challenge is offline
-        }
-      }
+          : undefined,
+      );
 
       const next: WalletSession = {
         address: pubKey,
@@ -267,10 +300,24 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       if (!pubKey) {
         throw new Error("xBull did not return a public key");
       }
+
+      const { token, warning } = await authenticateWalletChallenge(
+        pubKey,
+        sdk.signMessage
+          ? async (message) => {
+              const signed = await sdk.signMessage!({ message, publicKey: pubKey });
+              return typeof signed === "string" ? signed : signed.signedMessage;
+            }
+          : undefined,
+      );
+      if (warning) {
+        setError(warning);
+      }
+
       const next: WalletSession = {
         address: pubKey,
         walletType: "xbull",
-        token: null,
+        token,
         label: "xBull Wallet",
       };
       persistSession(next);
@@ -288,10 +335,23 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     setError(null);
     try {
       const { pubkey } = await requestAlbedoPublicKey("veritag-session");
+      const hasSignMessage =
+        typeof window !== "undefined" &&
+        Boolean(
+          (window as unknown as { albedo?: { signMessage?: unknown } }).albedo?.signMessage,
+        );
+      const { token, warning } = await authenticateWalletChallenge(
+        pubkey,
+        hasSignMessage ? (message) => signMessageWithAlbedo(message, pubkey) : undefined,
+      );
+      if (warning) {
+        setError(warning);
+      }
+
       const next: WalletSession = {
         address: pubkey,
         walletType: "albedo",
-        token: null,
+        token,
         label: "Albedo Wallet",
       };
       persistSession(next);
@@ -457,7 +517,11 @@ export function WalletProvider({ children }: { children: ReactNode }) {
               "SHA-256",
               new TextEncoder().encode(unsignedXdr),
             );
-            await signWithPasskeyAssertion(session.credentialId, new Uint8Array(digest));
+            const assertion = await signWithPasskeyAssertion(
+              session.credentialId,
+              new Uint8Array(digest),
+            );
+            return attachWebAuthnAssertionToXdr(unsignedXdr, session.address, assertion);
           } catch {
             // Headless / non-authenticator fallback uses envelope XDR for fee-sponsor relay
           }

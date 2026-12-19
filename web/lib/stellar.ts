@@ -723,17 +723,53 @@ export function detectInstalledWallets(): InstalledWalletsStatus {
 /**
  * Requests a public key from the Albedo popup wallet intent API.
  */
-export async function requestAlbedoPublicKey(token: string): Promise<{ pubkey: string }> {
+export async function requestAlbedoPublicKey(
+  token: string,
+): Promise<{ pubkey: string; signed_message?: string; signature?: string }> {
   const albedo =
     typeof window !== "undefined"
       ? (window as unknown as {
-          albedo?: { publicKey?: (params: { token: string }) => Promise<{ pubkey: string }> };
+          albedo?: {
+            publicKey?: (params: {
+              token: string;
+            }) => Promise<{ pubkey: string; signed_message?: string; signature?: string }>;
+          };
         }).albedo
       : undefined;
   if (!albedo?.publicKey) {
     throw new Error("Albedo wallet provider is unavailable in this browser.");
   }
   return albedo.publicKey({ token });
+}
+
+/**
+ * Signs an arbitrary challenge message using the Albedo popup wallet intent API.
+ */
+export async function signMessageWithAlbedo(
+  message: string,
+  pubkey?: string,
+): Promise<string> {
+  const albedo =
+    typeof window !== "undefined"
+      ? (window as unknown as {
+          albedo?: {
+            signMessage?: (params: {
+              message: string;
+              pubkey?: string;
+            }) => Promise<{ message_signature?: string; signature?: string } | string>;
+          };
+        }).albedo
+      : undefined;
+  if (!albedo?.signMessage) {
+    throw new Error("Albedo message signing is unsupported in this provider.");
+  }
+  const res = await albedo.signMessage({ message, ...(pubkey ? { pubkey } : {}) });
+  if (typeof res === "string") return res;
+  const sig = res.message_signature ?? res.signature;
+  if (!sig) {
+    throw new Error("Albedo did not return a message signature.");
+  }
+  return sig;
 }
 
 /**

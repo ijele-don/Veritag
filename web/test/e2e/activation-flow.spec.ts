@@ -12,10 +12,11 @@ test.describe("QR scan-to-activation end-to-end flow", () => {
     let capturedActivationBody = null as Record<string, unknown> | null;
 
     await page.addInitScript(() => {
-      if (navigator.credentials) {
-        navigator.credentials.create = () =>
-          Promise.reject(new DOMException("Platform authenticator unavailable in headless test", "NotAllowedError"));
-      }
+      // Simulate a non-authenticator headless environment so the explicit WebCrypto fallback is used
+      Object.defineProperty(window, "PublicKeyCredential", {
+        value: undefined,
+        configurable: true,
+      });
     });
 
     await page.route("**/v1/wallets/passkey", async (route) => {
@@ -72,5 +73,31 @@ test.describe("QR scan-to-activation end-to-end flow", () => {
     expect(capturedActivationBody?.serial).toBe(DEMO_SERIAL);
     expect(capturedActivationBody?.secret).toBe(PREFILLED_SECRET);
     expect(String(capturedActivationBody?.firstOwner ?? "")).toMatch(/^C[A-Z0-9]{55}$/);
+  });
+
+  test("surfaces a clear cancellation error when user cancels passkey prompt", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(window, "PublicKeyCredential", {
+        value: function PublicKeyCredential() {},
+        configurable: true,
+      });
+      if (navigator.credentials) {
+        navigator.credentials.create = () =>
+          Promise.reject(new DOMException("User cancelled passkey prompt", "NotAllowedError"));
+      }
+    });
+
+    await page.goto(
+      `/v/${DEMO_BRAND}/${DEMO_BATCH}/${DEMO_SERIAL}#s=${encodeURIComponent(PREFILLED_SECRET)}`,
+    );
+
+    await page.getByRole("button", { name: "+ Create Passkey Wallet" }).click();
+
+    await expect(
+      page.getByText(/Passkey creation was cancelled or not allowed/i),
+    ).toBeVisible();
+    await expect(page.getByPlaceholder("G... or C... smart wallet address")).toHaveValue("");
   });
 });

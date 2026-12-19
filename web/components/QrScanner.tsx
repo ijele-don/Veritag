@@ -115,6 +115,7 @@ export function QrScanner() {
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanAnnouncement, setScanAnnouncement] = useState<string>("");
   const [cameraActive, setCameraActive] = useState(false);
+  const [scannerMode, setScannerMode] = useState<"native" | "software" | null>(null);
   const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | undefined>(undefined);
   const [torchSupported, setTorchSupported] = useState(false);
@@ -228,6 +229,8 @@ export function QrScanner() {
       ).BarcodeDetector;
 
       if (BarcodeDetectorCtor && videoRef.current) {
+        setScannerMode("native");
+        setScanAnnouncement("Camera QR scanner started. Scanning...");
         const detector = new BarcodeDetectorCtor({ formats: ["qr_code"] });
         scanIntervalRef.current = setInterval(async () => {
           if (!videoRef.current || !streamRef.current) {
@@ -247,6 +250,38 @@ export function QrScanner() {
             // Continue scanning frames
           }
         }, 400);
+      } else if (videoRef.current) {
+        setScannerMode("software");
+        setScanAnnouncement("Software QR fallback active.");
+        const { default: jsQR } = await import("jsqr");
+        const canvas = document.createElement("canvas");
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (ctx) {
+          scanIntervalRef.current = setInterval(() => {
+            if (!videoRef.current || !streamRef.current) {
+              if (scanIntervalRef.current) clearInterval(scanIntervalRef.current);
+              return;
+            }
+            const width = videoRef.current.videoWidth || 320;
+            const height = videoRef.current.videoHeight || 240;
+            if (width === 0 || height === 0) return;
+            canvas.width = width;
+            canvas.height = height;
+            ctx.drawImage(videoRef.current, 0, 0, width, height);
+            try {
+              const imageData = ctx.getImageData(0, 0, width, height);
+              const code = jsQR(imageData.data, imageData.width, imageData.height);
+              if (code?.data) {
+                if (scanIntervalRef.current) clearInterval(scanIntervalRef.current);
+                handleStopCamera();
+                playScanSuccessFeedback();
+                routeFromQrPayload(code.data);
+              }
+            } catch {
+              // Continue scanning frames
+            }
+          }, 250);
+        }
       }
     } catch (err) {
       setScanError(formatCameraError(err));
@@ -268,6 +303,7 @@ export function QrScanner() {
     setTorchSupported(false);
     setZoomCapability({ supported: false, min: 1, max: 1, step: 0.1, current: 1 });
     setCameraActive(false);
+    setScannerMode(null);
     setScanAnnouncement("Camera QR scanner stopped.");
   }
 
@@ -356,13 +392,24 @@ export function QrScanner() {
 
       {cameraActive && (
         <div className="space-y-2">
-          <video
-            ref={videoRef}
-            aria-label="Live QR code camera preview"
-            className="h-44 w-full rounded-lg bg-black object-cover"
-            muted
-            playsInline
-          />
+          <div className="relative overflow-hidden rounded-lg bg-black">
+            <video
+              ref={videoRef}
+              aria-label="Live QR code camera preview"
+              className="h-44 w-full object-cover"
+              muted
+              playsInline
+            />
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 flex items-center justify-center"
+            >
+              <div className="h-28 w-28 rounded-xl border-2 border-emerald-400/85 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]" />
+            </div>
+            <div className="absolute bottom-2 left-2 rounded-md bg-slate-900/80 px-2 py-0.5 text-[11px] font-medium text-white">
+              {scannerMode === "software" ? "Software QR fallback active" : "Scanning..."}
+            </div>
+          </div>
 
           <div className="flex flex-wrap items-center gap-2">
             {videoDevices.length > 0 && (

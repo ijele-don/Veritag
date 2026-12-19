@@ -1,4 +1,7 @@
+import { Address, StrKey, TransactionBuilder, xdr } from "@stellar/stellar-sdk";
+import { Buffer } from "buffer";
 import {
+  base64UrlDecode,
   base64UrlEncode,
   derSignatureToCompactLowS,
   derivePasskeySalt,
@@ -28,18 +31,51 @@ function bufferToHex(buf: ArrayBuffer | Uint8Array): string {
     .join("");
 }
 
+export interface RegisterPasskeyOptions {
+  allowSoftwareFallback?: boolean;
+}
+
+function formatPasskeyRegistrationError(err: unknown): Error {
+  const name =
+    err instanceof DOMException
+      ? err.name
+      : err && typeof err === "object" && "name" in err
+        ? String((err as { name: unknown }).name)
+        : "";
+  switch (name) {
+    case "NotAllowedError":
+      return new Error(
+        "Passkey creation was cancelled or not allowed. Please approve the biometric/passkey prompt to continue.",
+      );
+    case "AbortError":
+      return new Error("Passkey creation was aborted. Please try again.");
+    case "InvalidStateError":
+      return new Error("A passkey for this account already exists on this device.");
+    default:
+      return err instanceof Error
+        ? err
+        : new Error("Passkey registration failed in this browser.");
+  }
+}
+
 /**
  * Creates a WebAuthn passkey (`secp256r1` / ES256) in the browser (with WebCrypto P-256 fallback
- * in headless/non-authenticator environments) and deploys/registers its deterministic Soroban
+ * strictly in non-authenticator/test environments) and deploys/registers its deterministic Soroban
  * `PasskeyAccountContract` (`C...`) via the backend factory relayer.
  */
 export async function registerPasskeySmartWallet(
   label = "Veritag Consumer Wallet",
+  options?: RegisterPasskeyOptions,
 ): Promise<PasskeyWalletCredential> {
   let credentialId = "";
   let publicKeyHex = "";
 
-  if (typeof window !== "undefined" && window.PublicKeyCredential && navigator.credentials?.create) {
+  const hasWebAuthn =
+    typeof window !== "undefined" &&
+    Boolean(window.PublicKeyCredential) &&
+    Boolean(navigator.credentials?.create);
+
+  if (hasWebAuthn) {
     try {
       const challenge = crypto.getRandomValues(new Uint8Array(32));
       const userId = crypto.getRandomValues(new Uint8Array(16));
@@ -67,7 +103,13 @@ export async function registerPasskeySmartWallet(
         },
       })) as PublicKeyCredential | null;
 
-      if (credential) {
+      if (!credential) {
+        if (!options?.allowSoftwareFallback) {
+          throw new Error(
+            "Passkey creation was cancelled. Please approve the biometric/passkey prompt to continue.",
+          );
+        }
+      } else {
         const response = credential.response as AuthenticatorAttestationResponse;
         const pubKeyDer = response.getPublicKey?.();
         if (pubKeyDer) {
@@ -76,12 +118,18 @@ export async function registerPasskeySmartWallet(
           credentialId = credential.id;
         }
       }
-    } catch {
-      // Fall back to WebCrypto P-256 key generation when platform authenticator is unavailable
+    } catch (err) {
+      if (!options?.allowSoftwareFallback) {
+        throw formatPasskeyRegistrationError(err);
+      }
+      // Explicit software fallback requested for non-authenticator test environments
     }
   }
 
   if (!publicKeyHex) {
+    if (hasWebAuthn && !options?.allowSoftwareFallback) {
+      throw new Error("Passkey authenticator did not return a valid P-256 public key.");
+    }
     const keyPair = await crypto.subtle.generateKey(
       { name: "ECDSA", namedCurve: "P-256" },
       true,
@@ -319,12 +367,22 @@ export async function signWithPasskeyAssertion(
     throw new Error("WebAuthn assertion signing is unavailable in this environment");
   }
 
+  const allowCredentials: PublicKeyCredentialDescriptor[] = credentialId
+    ? [
+        {
+          id: Uint8Array.from(base64UrlDecode(credentialId)),
+          type: "public-key",
+        },
+      ]
+    : [];
+
   const assertion = (await navigator.credentials.get({
     publicKey: {
       challenge: challengeBytes.buffer.slice(
         challengeBytes.byteOffset,
         challengeBytes.byteOffset + challengeBytes.byteLength,
       ) as ArrayBuffer,
+      ...(allowCredentials.length > 0 ? { allowCredentials } : {}),
       userVerification: "required",
       timeout: 60_000,
     },
@@ -345,6 +403,84 @@ export async function signWithPasskeyAssertion(
     ),
     signatureHex: bufferToHex(compactSig),
   };
+}
+
+/**
+ * Attaches a signed WebAuthn secp256r1 assertion to a Soroban transaction envelope's
+ * `InvokeHostFunctionOp` authorization entries and decorated signatures.
+ */
+export function attachWebAuthnAssertionToXdr(
+  unsignedXdr: string,
+  smartAccountAddress: string,
+  assertion: SignedWebAuthnAssertion,
+): string {
+  const tx = TransactionBuilder.fromXDR(unsignedXdr, PUBLIC_CONFIG.networkPassphrase);
+  const envelope = tx.toEnvelope();
+  const v1 = envelope.v1();
+
+  const firstOp = v1.tx().operations()[0];
+  if (firstOp && firstOp.body().switch().name === "invokeHostFunction") {
+    const invokeOp = firstOp.body().invokeHostFunctionOp();
+    const hostFn = invokeOp.hostFunction();
+    if (hostFn.switch().name === "hostFunctionTypeInvokeContract") {
+      const signatureMap = xdr.ScVal.scvMap([
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol("authenticator_data"),
+          val: xdr.ScVal.scvBytes(Buffer.from(assertion.authenticatorDataHex, "hex")),
+        }),
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol("client_data_json"),
+          val: xdr.ScVal.scvBytes(Buffer.from(assertion.clientDataJsonBase64, "base64")),
+        }),
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol("credential_id"),
+          val: xdr.ScVal.scvString(assertion.credentialId),
+        }),
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol("signature"),
+          val: xdr.ScVal.scvBytes(Buffer.from(assertion.signatureHex, "hex")),
+        }),
+      ]);
+
+      const scAddress = StrKey.isValidContract(smartAccountAddress)
+        ? Address.fromString(smartAccountAddress).toScAddress()
+        : Address.fromString(
+            StrKey.isValidEd25519PublicKey(smartAccountAddress)
+              ? smartAccountAddress
+              : "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+          ).toScAddress();
+
+      const authEntry = new xdr.SorobanAuthorizationEntry({
+        credentials: xdr.SorobanCredentials.sorobanCredentialsAddress(
+          new xdr.SorobanAddressCredentials({
+            address: scAddress,
+            nonce: new xdr.Int64(0),
+            signatureExpirationLedger: 0,
+            signature: signatureMap,
+          }),
+        ),
+        rootInvocation: new xdr.SorobanAuthorizedInvocation({
+          function: xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(
+            hostFn.invokeContract(),
+          ),
+          subInvocations: [],
+        }),
+      });
+      invokeOp.auth([...invokeOp.auth(), authEntry]);
+    }
+  }
+
+  const sigBytes = Buffer.from(assertion.signatureHex, "hex");
+  if (sigBytes.length === 64) {
+    const hint = Buffer.alloc(4);
+    Buffer.from(assertion.credentialId, "utf8").copy(hint, 0, 0, 4);
+    v1.signatures([
+      ...v1.signatures(),
+      new xdr.DecoratedSignature({ hint, signature: sigBytes }),
+    ]);
+  }
+
+  return envelope.toXDR("base64");
 }
 
 export interface PasskeySupportStatus {

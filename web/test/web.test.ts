@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
+import { base64UrlDecode, base64UrlEncode } from "@veritag/sdk";
 import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import axe from "axe-core";
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,11 +10,20 @@ import {
   buildCertificateSvg,
 } from "../lib/certificate-generator.js";
 import {
-  authenticateExistingPasskey,
+  attachWebAuthnAssertionToXdr,
   registerPasskeySmartWallet,
+  signWithPasskeyAssertion,
 } from "../lib/passkey.js";
-import { encodeBase64Bytes, encodeUtf8Base64 } from "../components/ClaimResolutionModal.js";
-import { TransferCountdownCard } from "../components/TransferCountdownCard.js";
+
+const routerPushMock = vi.fn();
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: routerPushMock, refresh: vi.fn() }),
+}));
+
+const jsQrMock = vi.fn();
+vi.mock("jsqr", () => ({
+  default: jsQrMock,
+}));
 
 vi.mock("canvas-confetti", () => ({
   default: {
@@ -44,6 +54,7 @@ import {
   detectTorchCapability,
   filterVideoInputDevices,
   formatCameraError,
+  QrScanner,
 } from "../components/QrScanner.js";
 import { AppThemeProvider, ThemeToggle } from "../components/ThemeToggle.js";
 import {
@@ -52,7 +63,13 @@ import {
   setScanMuted,
   toggleScanMuted,
 } from "../lib/feedback.js";
-import { dispatchWalletConnection, type WalletSession } from "../lib/wallet-context.js";
+import {
+  dispatchWalletConnection,
+  useWallet,
+  WALLET_STORAGE_KEY,
+  WalletProvider,
+  type WalletSession,
+} from "../lib/wallet-context.js";
 
 describe("@veritag/web verification & passkey wallet logic", () => {
   beforeEach(() => {
@@ -642,6 +659,272 @@ describe("Responsive layout: Stellar address formatting", () => {
 
   it("leaves short serials unchanged", () => {
     expect(truncateAddress("CH-2026")).toBe("CH-2026");
+  });
+});
+
+// ─── #307 Passkey allowCredentials & Soroban WebAuthn assertion attachment ─────
+
+describe("#307 Passkey allowCredentials & assertion attachment", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("decodes credentialId (base64url -> Uint8Array) and passes allowCredentials to navigator.credentials.get", async () => {
+    const rawCredId = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    const credentialId = base64UrlEncode(rawCredId);
+    const challenge = new Uint8Array(32).fill(0xab);
+
+    // Valid minimal DER ECDSA signature: 0x30 0x06 0x02 0x01 0x01 0x02 0x01 0x02
+    const derSig = new Uint8Array([0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02]);
+    const authData = new Uint8Array(37).fill(0x11);
+    const clientData = new TextEncoder().encode('{"type":"webauthn.get","challenge":"abc"}');
+
+    const getMock = vi.fn().mockResolvedValue({
+      id: credentialId,
+      response: {
+        authenticatorData: authData.buffer,
+        clientDataJSON: clientData.buffer,
+        signature: derSig.buffer,
+      },
+    });
+
+    Object.defineProperty(navigator, "credentials", {
+      value: { get: getMock },
+      configurable: true,
+    });
+
+    const assertion = await signWithPasskeyAssertion(credentialId, challenge);
+
+    expect(getMock).toHaveBeenCalledTimes(1);
+    const callArg = getMock.mock.calls[0]?.[0] as CredentialRequestOptions;
+    const allowList = callArg.publicKey?.allowCredentials;
+    expect(allowList).toHaveLength(1);
+    expect(allowList?.[0]?.type).toBe("public-key");
+    expect(allowList?.[0]?.id).toBeInstanceOf(Uint8Array);
+    expect(Buffer.from(allowList?.[0]?.id as Uint8Array).equals(base64UrlDecode(credentialId))).toBe(true);
+
+    expect(assertion.credentialId).toBe(credentialId);
+    expect(assertion.authenticatorDataHex).toBe(Buffer.from(authData).toString("hex"));
+    expect(assertion.signatureHex).toHaveLength(128);
+  });
+
+  it("attaches SignedWebAuthnAssertion to Soroban auth entry and decorated signatures in signContractAction", async () => {
+    const smartAddr = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+    const unsignedXdr = buildUnsignedRegistryTxXdr({
+      callerAddress: smartAddr,
+      method: "activate",
+    });
+
+    const signedXdr = attachWebAuthnAssertionToXdr(unsignedXdr, smartAddr, {
+      credentialId: "cred-123",
+      authenticatorDataHex: "aabbccdd",
+      clientDataJsonBase64: btoa('{"type":"webauthn.get"}'),
+      signatureHex: "11".repeat(64),
+    });
+
+    const parsedTx = TransactionBuilder.fromXDR(signedXdr, PUBLIC_CONFIG.networkPassphrase);
+    expect(parsedTx.signatures).toHaveLength(1);
+
+    const invokeOp = parsedTx.toEnvelope().v1().tx().operations()[0]?.body().invokeHostFunctionOp();
+    const authEntries = invokeOp?.auth() ?? [];
+    expect(authEntries).toHaveLength(1);
+    const sigVal = authEntries[0]?.credentials().address().signature();
+    const mapEntries = sigVal?.map() ?? [];
+    const keys = mapEntries.map((e) => e.key().sym().toString());
+    expect(keys).toEqual([
+      "authenticator_data",
+      "client_data_json",
+      "credential_id",
+      "signature",
+    ]);
+  });
+});
+
+// ─── #309 Passkey cancellation error handling ─────────────────────────────────
+
+describe("#309 Passkey cancellation & explicit fallback", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("re-throws NotAllowedError, AbortError, and InvalidStateError with user-friendly messages when PublicKeyCredential exists", async () => {
+    Object.defineProperty(window, "PublicKeyCredential", {
+      value: function PublicKeyCredential() {},
+      configurable: true,
+    });
+
+    for (const [name, expectedSubstring] of [
+      ["NotAllowedError", "cancelled or not allowed"],
+      ["AbortError", "aborted"],
+      ["InvalidStateError", "already exists"],
+    ] as const) {
+      Object.defineProperty(navigator, "credentials", {
+        value: {
+          create: vi.fn().mockRejectedValue(new DOMException("err", name)),
+        },
+        configurable: true,
+      });
+
+      await expect(registerPasskeySmartWallet("User Wallet")).rejects.toThrow(
+        expectedSubstring,
+      );
+    }
+
+    // Explicit software fallback still works when allowSoftwareFallback is true
+    const fallbackCred = await registerPasskeySmartWallet("Test Wallet", {
+      allowSoftwareFallback: true,
+    });
+    expect(fallbackCred.stellarSmartAddress.startsWith("C")).toBe(true);
+
+    Object.defineProperty(window, "PublicKeyCredential", {
+      value: undefined,
+      configurable: true,
+    });
+  });
+});
+
+// ─── #319 Software QR decoding fallback ───────────────────────────────────────
+
+describe("#319 Software QR decoding fallback", () => {
+  beforeEach(() => {
+    routerPushMock.mockReset();
+    jsQrMock.mockReset();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("activates software QR fallback when window.BarcodeDetector is absent and routes decoded payload", async () => {
+    vi.useFakeTimers();
+    delete (window as unknown as { BarcodeDetector?: unknown }).BarcodeDetector;
+
+    const stopTrack = vi.fn();
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: {
+        getUserMedia: vi.fn().mockResolvedValue({
+          getTracks: () => [{ stop: stopTrack, getCapabilities: () => ({}) }],
+        }),
+        enumerateDevices: vi.fn().mockResolvedValue([]),
+      },
+      configurable: true,
+    });
+
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+    const drawImageMock = vi.fn();
+    const getImageDataMock = vi.fn().mockReturnValue({
+      data: new Uint8ClampedArray(320 * 240 * 4),
+      width: 320,
+      height: 240,
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage: drawImageMock,
+      getImageData: getImageDataMock,
+    } as unknown as CanvasRenderingContext2D);
+
+    jsQrMock.mockReturnValue({
+      data: "https://veritag.app/v/GB7TAYRUZGE6TVT7NHP5SMIZRNQA6PLM423EYISAOAP3MKYIQMVYP2JO/batch1/SN-777",
+    });
+
+    render(React.createElement(QrScanner));
+    fireEvent.click(screen.getByRole("button", { name: "Open camera QR scanner" }));
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("Software QR fallback active")).toBeTruthy();
+
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+
+    expect(drawImageMock).toHaveBeenCalled();
+    expect(jsQrMock).toHaveBeenCalled();
+    expect(routerPushMock).toHaveBeenCalledWith(
+      "/v/GB7TAYRUZGE6TVT7NHP5SMIZRNQA6PLM423EYISAOAP3MKYIQMVYP2JO/batch1/SN-777",
+    );
+    expect(stopTrack).toHaveBeenCalled();
+  });
+});
+
+// ─── #308 xBull & Albedo challenge-response JWT auth ──────────────────────────
+
+describe("#308 xBull & Albedo challenge-response JWT authentication", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    delete (window as unknown as { xBullSDK?: unknown }).xBullSDK;
+    delete (window as unknown as { albedo?: unknown }).albedo;
+    vi.unstubAllGlobals();
+  });
+
+  it("authenticates xBull and Albedo via /v1/auth/challenge and /v1/auth/verify, and warns when signMessage is unsupported", async () => {
+    const pubKey = Keypair.random().publicKey();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).includes("/v1/auth/challenge")) {
+          return {
+            ok: true,
+            json: async () => ({ nonce: "n-123", message: "Sign this challenge" }),
+          };
+        }
+        if (String(url).includes("/v1/auth/verify")) {
+          return {
+            ok: true,
+            json: async () => ({ token: "jwt-wallet-token" }),
+          };
+        }
+        return { ok: false };
+      }),
+    );
+
+    (window as unknown as { xBullSDK?: unknown }).xBullSDK = {
+      connect: vi.fn().mockResolvedValue(undefined),
+      getPublicKey: vi.fn().mockResolvedValue(pubKey),
+      sign: vi.fn(),
+      signMessage: vi.fn().mockResolvedValue("xbull-sig-hex"),
+    };
+
+    (window as unknown as { albedo?: unknown }).albedo = {
+      publicKey: vi.fn().mockResolvedValue({ pubkey: pubKey }),
+      signMessage: vi.fn().mockResolvedValue({ message_signature: "albedo-sig-hex" }),
+    };
+
+    let ctxRef!: ReturnType<typeof useWallet>;
+    function Harness() {
+      ctxRef = useWallet();
+      return null;
+    }
+
+    render(
+      React.createElement(WalletProvider, null, React.createElement(Harness)),
+    );
+
+    const xbullSession = await act(async () => ctxRef.connectXBull());
+    expect(xbullSession?.walletType).toBe("xbull");
+    expect(xbullSession?.token).toBe("jwt-wallet-token");
+
+    const albedoSession = await act(async () => ctxRef.connectAlbedo());
+    expect(albedoSession?.walletType).toBe("albedo");
+    expect(albedoSession?.token).toBe("jwt-wallet-token");
+
+    // Graceful fallback with warning when signMessage is unsupported
+    (window as unknown as { albedo?: unknown }).albedo = {
+      publicKey: vi.fn().mockResolvedValue({ pubkey: pubKey }),
+    };
+    const fallbackSession = await act(async () => ctxRef.connectAlbedo());
+    expect(fallbackSession?.token).toBeNull();
+    expect(ctxRef.error).toContain("unsupported");
+    expect(window.localStorage.getItem(WALLET_STORAGE_KEY)).toBeTruthy();
   });
 });
 
